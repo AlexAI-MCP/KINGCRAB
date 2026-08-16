@@ -293,7 +293,15 @@ class ColonyStore:
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         self.home.mkdir(parents=True, exist_ok=True)
+        try:
+            self.home.chmod(0o700)
+        except OSError:
+            pass
         connection = sqlite3.connect(str(self.database), timeout=10)
+        try:
+            self.database.chmod(0o600)
+        except OSError:
+            pass
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA journal_mode = WAL")
@@ -310,6 +318,11 @@ class ColonyStore:
         first_initialize = not self.database.exists()
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.home.chmod(0o700)
+            self.artifacts_dir.chmod(0o700)
+        except OSError:
+            pass
         with self.connection() as connection:
             connection.executescript(SCHEMA)
             mission_columns = {
@@ -372,6 +385,15 @@ class ColonyStore:
                 + "\n",
                 encoding="utf-8",
             )
+            try:
+                config.chmod(0o600)
+            except OSError:
+                pass
+        try:
+            config.chmod(0o600)
+            self.database.chmod(0o600)
+        except OSError:
+            pass
         if first_initialize:
             self.append_event(None, "workspace_initialized", "SYSTEM", {"workspace": str(self.workspace)})
         return {"workspace": str(self.workspace), "database": str(self.database), "config": str(config)}

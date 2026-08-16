@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -10,15 +12,55 @@ from pathlib import Path
 from typing import Any, Dict
 
 
+def _chmod_private(path: Path, mode: int) -> None:
+    try:
+        path.chmod(mode)
+    except OSError:
+        pass
+
+
 def runtime_paths(workspace: Path) -> Dict[str, Path]:
     root = workspace.resolve() / ".crabagent"
     digest = hashlib.sha256(str(workspace.resolve()).encode("utf-8")).hexdigest()[:12]
+    runtime_root = Path(os.environ.get("CRABAGENT_RUNTIME_DIR") or ("/tmp/crabagent-%s" % os.getuid()))
     return {
         "root": root,
-        "socket": Path("/tmp/crabagent-%s.sock" % digest),
+        "runtime_root": runtime_root,
+        "socket": runtime_root / ("%s.sock" % digest),
+        "auth": root / "runtime-auth.json",
         "pid": root / "crabd.pid",
         "log": root / "crabd.log",
     }
+
+
+def secure_runtime_paths(paths: Dict[str, Path]) -> None:
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    _chmod_private(paths["root"], 0o700)
+    paths["runtime_root"].mkdir(parents=True, exist_ok=True)
+    _chmod_private(paths["runtime_root"], 0o700)
+
+
+def runtime_auth_token(workspace: Path, *, create: bool) -> str:
+    paths = runtime_paths(workspace)
+    secure_runtime_paths(paths)
+    auth_path = paths["auth"]
+    try:
+        payload = json.loads(auth_path.read_text(encoding="utf-8"))
+        token = str(payload.get("token") or "")
+    except (OSError, ValueError, TypeError):
+        token = ""
+    if len(token) >= 32:
+        _chmod_private(auth_path, 0o600)
+        return token
+    if not create:
+        return ""
+    token = secrets.token_urlsafe(32)
+    temporary = auth_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"schema": "crabagent-runtime-auth/v1", "token": token}, indent=2) + "\n", encoding="utf-8")
+    _chmod_private(temporary, 0o600)
+    temporary.replace(auth_path)
+    _chmod_private(auth_path, 0o600)
+    return token
 
 
 def _compute_runtime_revision() -> str:
@@ -51,7 +93,8 @@ class DaemonClient:
         self.paths = runtime_paths(self.workspace)
 
     def request(self, action: str, **payload: Any) -> Dict[str, Any]:
-        message = {"action": action, "payload": payload}
+        token = runtime_auth_token(self.workspace, create=False)
+        message = {"action": action, "payload": payload, "auth": token}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             # Read-only OpenCrab inventory calls can legitimately take longer than
             # a local state request; the TUI invokes them on a background thread.
@@ -90,7 +133,8 @@ def start_daemon(workspace: Path, wait_seconds: float = 5.0) -> DaemonClient:
 
     workspace = workspace.resolve()
     paths = runtime_paths(workspace)
-    paths["root"].mkdir(parents=True, exist_ok=True)
+    secure_runtime_paths(paths)
+    runtime_auth_token(workspace, create=True)
     client = DaemonClient(workspace)
     if client.ping():
         current = client.request("ping")
@@ -101,6 +145,7 @@ def start_daemon(workspace: Path, wait_seconds: float = 5.0) -> DaemonClient:
         while client.ping() and time.monotonic() < restart_deadline:
             time.sleep(0.05)
     log_handle = paths["log"].open("ab")
+    _chmod_private(paths["log"], 0o600)
     subprocess.Popen(
         [sys.executable, "-m", "crabagent.daemon", "--workspace", str(workspace)],
         stdin=subprocess.DEVNULL,
